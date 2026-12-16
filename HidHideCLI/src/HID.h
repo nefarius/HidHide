@@ -17,6 +17,8 @@ namespace HidHide
         std::wstring          serialNumber;
         std::wstring          usage;
         std::wstring          description;
+        std::wstring          busReportedName;         // Product name as reported by the bus (USB iProduct), available even when the device can't be opened
+        std::wstring          gameControllerPanelName; // Name shown in the Game Controllers control panel (DirectInput OEMName)
         DeviceInstancePath    deviceInstancePath;
         DeviceInstancePath    xusbDeviceInstancePath;
         DeviceInstancePath    baseContainerDeviceInstancePath;

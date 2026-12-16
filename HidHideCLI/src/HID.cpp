@@ -112,6 +112,110 @@ namespace
         if (auto const result{ ::CM_Locate_DevNodeW(&devInst, const_cast<DEVINSTID_W>(deviceInstancePath.c_str()), CM_LOCATE_DEVNODE_NORMAL) }; (CR_NO_SUCH_DEVNODE == result) || (CR_SUCCESS == result)) return (CR_SUCCESS == result); else THROW_CONFIGRET(result);
     }
 
+    // Trim leading and trailing whitespace
+    std::wstring Trim(_In_ std::wstring const& value)
+    {
+        auto const first{ value.find_first_not_of(L" \t\r\n") };
+        if (std::wstring::npos == first) return (std::wstring{});
+        auto const last{ value.find_last_not_of(L" \t\r\n") };
+        return (value.substr(first, (last - first + 1)));
+    }
+
+    // Is the name one of the generic names Windows assigns to devices without a proper name
+    bool GenericName(_In_ std::wstring const& name)
+    {
+        static constexpr LPCWSTR genericNames[] =
+        {
+            L"HID-compliant game controller",
+            L"HID-compliant device",
+            L"HID-compliant vendor-defined device",
+            L"USB Input Device",
+            L"USB Composite Device",
+            L"Generic USB Hub",
+            L"Bluetooth LE XINPUT compatible input device",
+        };
+        auto const trimmed{ Trim(name) };
+        if (trimmed.empty()) return (true);
+        for (auto const genericName : genericNames)
+        {
+            if (0 == ::_wcsicmp(trimmed.c_str(), genericName)) return (true);
+        }
+        return (false);
+    }
+
+    // Get a string property of a device node; returns an empty string when the property isn't available
+    std::wstring DevNodeStringProperty(_In_ DEVINST devInst, _In_ DEVPROPKEY const& propertyKey)
+    {
+        DEVPROPTYPE devPropType{};
+        ULONG       needed{};
+        if (CR_BUFFER_SMALL != ::CM_Get_DevNode_PropertyW(devInst, &propertyKey, &devPropType, nullptr, &needed, 0)) return (std::wstring{});
+        if ((DEVPROP_TYPE_STRING != devPropType) || (0 == needed)) return (std::wstring{});
+        std::vector<WCHAR> buffer((needed / sizeof(WCHAR)) + 1);
+        if (CR_SUCCESS != ::CM_Get_DevNode_PropertyW(devInst, &propertyKey, &devPropType, reinterpret_cast<PBYTE>(buffer.data()), &needed, 0)) return (std::wstring{});
+        return (Trim(buffer.data()));
+    }
+
+    // Get the product name as reported by the bus (USB iProduct string)
+    // The HID device node itself typically doesn't carry this property, hence walk up the parents, stopping at the base container device
+    // Note that this property is cached by PnP and remains available while the device is cloaked or opened exclusively
+    std::wstring BusReportedName(_In_ DeviceInstancePath const& deviceInstancePath, _In_ DeviceInstancePath const& baseContainerDeviceInstancePath)
+    {
+        TRACE_ALWAYS(L"");
+        DEVINST devInst{};
+        if (CR_SUCCESS != ::CM_Locate_DevNodeW(&devInst, const_cast<DEVINSTID_W>(deviceInstancePath.c_str()), CM_LOCATE_DEVNODE_PHANTOM)) return (std::wstring{});
+
+        constexpr size_t maxLevels{ 4 };
+        for (size_t level{}; (level < maxLevels); level++)
+        {
+            if (auto const name{ DevNodeStringProperty(devInst, DEVPKEY_Device_BusReportedDeviceDesc) }; !GenericName(name)) return (name);
+
+            // Stop when the base container device (or the top of a stand-alone device) has been examined
+            auto const instanceId{ DevNodeStringProperty(devInst, DEVPKEY_Device_InstanceId) };
+            if (baseContainerDeviceInstancePath.empty() ? (0 < level) : (0 == ::_wcsicmp(instanceId.c_str(), baseContainerDeviceInstancePath.c_str()))) break;
+
+            DEVINST devInstParent{};
+            if (CR_SUCCESS != ::CM_Get_Parent(&devInstParent, devInst, 0)) break;
+            devInst = devInstParent;
+        }
+        return (std::wstring{});
+    }
+
+    // Extract the "VID_xxxx&PID_xxxx" part of a device instance path; returns an empty string when not present
+    std::wstring VendorProductId(_In_ DeviceInstancePath const& deviceInstancePath)
+    {
+        std::wstring upper{ deviceInstancePath };
+        std::transform(std::begin(upper), std::end(upper), std::begin(upper), [](wchar_t c) { return (static_cast<wchar_t>(std::towupper(c))); });
+        auto const vid{ upper.find(L"VID_") };
+        if (std::wstring::npos == vid) return (std::wstring{});
+        constexpr size_t length{ 17 }; // VID_xxxx&PID_xxxx
+        if (((vid + length) > upper.size()) || (0 != upper.compare(vid + 8, 5, L"&PID_"))) return (std::wstring{});
+        auto const result{ upper.substr(vid, length) };
+        for (auto const offset : { 4, 5, 6, 7, 13, 14, 15, 16 })
+        {
+            if (0 == std::iswxdigit(result[offset])) return (std::wstring{});
+        }
+        return (result);
+    }
+
+    // Get the name shown in the Game Controllers control panel (joy.cpl), as registered by DirectInput for the vendor and product id
+    std::wstring GameControllerPanelName(_In_ DeviceInstancePath const& deviceInstancePath)
+    {
+        TRACE_ALWAYS(L"");
+        auto const vendorProductId{ VendorProductId(deviceInstancePath) };
+        if (vendorProductId.empty()) return (std::wstring{});
+        auto const subKey{ std::wstring(L"System\\CurrentControlSet\\Control\\MediaProperties\\PrivateProperties\\Joystick\\OEM\\") + vendorProductId };
+        for (auto const rootKey : { HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE })
+        {
+            DWORD needed{};
+            if (ERROR_SUCCESS != ::RegGetValueW(rootKey, subKey.c_str(), L"OEMName", RRF_RT_REG_SZ, nullptr, nullptr, &needed)) continue;
+            std::vector<WCHAR> buffer((needed / sizeof(WCHAR)) + 1);
+            needed = static_cast<DWORD>(buffer.size() * sizeof(WCHAR));
+            if (ERROR_SUCCESS != ::RegGetValueW(rootKey, subKey.c_str(), L"OEMName", RRF_RT_REG_SZ, nullptr, buffer.data(), &needed)) continue;
+            if (auto const name{ Trim(buffer.data()) }; !GenericName(name)) return (name);
+        }
+        return (std::wstring{});
+    }
+
     // Get the usage name from the usage page and usage id
     // Based on Revision 1.2 of standard (see also https://usb.org/sites/default/files/hut1_2.pdf)
     std::wstring Usage(_In_ HIDP_CAPS const& capabilities)
@@ -314,6 +418,8 @@ namespace
         result.baseContainerDeviceInstancePath = BaseContainerDeviceInstancePath(deviceInstancePath);
         result.baseContainerClassGuid          = DeviceClassGuid(result.baseContainerDeviceInstancePath);
         result.baseContainerDeviceCount        = BaseContainerDeviceCount(result.baseContainerDeviceInstancePath);
+        result.busReportedName                 = BusReportedName(deviceInstancePath, result.baseContainerDeviceInstancePath);
+        result.gameControllerPanelName         = GameControllerPanelName(deviceInstancePath);
 
         // Open a handle to communicate with the HID device
         auto const deviceObject{ CloseHandlePtr(::CreateFileW(symbolicLink.c_str(), GENERIC_READ, (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE), nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr), &::CloseHandle) };
@@ -387,6 +493,59 @@ namespace
             }
         }
     }
+
+    // Merge the best available name of a single device into the model information
+    // Preference: vendor + product (device could be opened), Game Controllers panel name, bus reported name
+    void MergeDeviceName(_Inout_ std::vector<std::wstring>& model, _In_ HidHide::HidDeviceInformation const& hidDeviceInformation)
+    {
+        TRACE_ALWAYS(L"");
+        if (!GenericName(hidDeviceInformation.product))
+        {
+            MergeModelInformation(model, hidDeviceInformation.vendor);
+            MergeModelInformation(model, hidDeviceInformation.product);
+        }
+        else if (!hidDeviceInformation.gameControllerPanelName.empty())
+        {
+            MergeModelInformation(model, hidDeviceInformation.gameControllerPanelName);
+        }
+        else if (!hidDeviceInformation.busReportedName.empty())
+        {
+            MergeModelInformation(model, hidDeviceInformation.busReportedName);
+        }
+    }
+
+    // Make friendly names unique by appending the vendor and product id (and when still not unique a sequence number)
+    HidHide::FriendlyNamesAndHidDeviceInformation MakeFriendlyNamesUnique(_In_ HidHide::FriendlyNamesAndHidDeviceInformation const& friendlyNames)
+    {
+        TRACE_ALWAYS(L"");
+        HidHide::FriendlyNamesAndHidDeviceInformation withIds;
+        for (auto const& entry : friendlyNames)
+        {
+            auto name{ entry.first };
+            if (1 < friendlyNames.count(entry.first))
+            {
+                for (auto const& hidDevice : entry.second)
+                {
+                    if (auto const vendorProductId{ VendorProductId(hidDevice.deviceInstancePath) }; !vendorProductId.empty())
+                    {
+                        name += L" (" + vendorProductId + L")";
+                        break;
+                    }
+                }
+            }
+            withIds.emplace(std::make_pair(name, entry.second));
+        }
+
+        HidHide::FriendlyNamesAndHidDeviceInformation result;
+        std::map<std::wstring, size_t> sequence;
+        for (auto const& entry : withIds)
+        {
+            auto name{ entry.first };
+            if (1 < withIds.count(entry.first)) name += L" #" + std::to_wstring(++sequence[entry.first]);
+            result.emplace(std::make_pair(name, entry.second));
+        }
+        return (result);
+    }
 }
 
 namespace HidHide
@@ -417,8 +576,7 @@ namespace HidHide
             if (it->first.empty())
             {
                 // When the device doesn't has a base container id then the friendly name will be based on just this one device
-                MergeModelInformation(model, it->second.vendor);
-                MergeModelInformation(model, it->second.product);
+                MergeDeviceName(model, it->second);
                 hidDevices.emplace_back(it->second);
             }
             else
@@ -427,8 +585,7 @@ namespace HidHide
                 for(auto const key{ it->first }; ((std::end(baseContainerDeviceInstancePathAndHidDeviceInformation) != it) && (it->first == key)); it++)
                 {
                     gamingDevice = (gamingDevice || it->second.gamingDevice);
-                    MergeModelInformation(model, it->second.vendor);
-                    MergeModelInformation(model, it->second.product);
+                    MergeDeviceName(model, it->second);
                     hidDevices.emplace_back(it->second);
                 }
 
@@ -453,7 +610,7 @@ namespace HidHide
             }
         }
 
-        // Process each unique base container instance path and replace 
-        return (result);
+        // Make sure every entry can be told apart
+        return (MakeFriendlyNamesUnique(result));
     }
 }

@@ -49,6 +49,8 @@ namespace
             << L"\"serialNumber\" : \"" << escape_json(hidDeviceInformation.serialNumber) << L"\" ," << std::endl \
             << L"\"usage\" : \"" << escape_json(hidDeviceInformation.usage) << L"\" ," << std::endl \
             << L"\"description\" : \"" << escape_json(hidDeviceInformation.description) << L"\" ," << std::endl \
+            << L"\"busReportedName\" : \"" << escape_json(hidDeviceInformation.busReportedName) << L"\" ," << std::endl \
+            << L"\"gameControllerPanelName\" : \"" << escape_json(hidDeviceInformation.gameControllerPanelName) << L"\" ," << std::endl \
             << L"\"deviceInstancePath\" : \"" << escape_json(hidDeviceInformation.deviceInstancePath) << L"\" ," << std::endl \
             << L"\"xusbDeviceInstancePath\" : \"" << escape_json(hidDeviceInformation.xusbDeviceInstancePath) << L"\" ," << std::endl \
             << L"\"baseContainerDeviceInstancePath\" : \"" << escape_json(hidDeviceInformation.baseContainerDeviceInstancePath) << L"\" ," << std::endl \
